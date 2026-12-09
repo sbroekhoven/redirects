@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	"github.com/sbroekhoven/redirects"
 )
@@ -21,6 +22,9 @@ func main() {
 	mdFlag := flag.Bool("markdown", false, "output as Markdown table")
 	noColorFlag := flag.Bool("no-color", false, "disable colored output")
 	versionFlag := flag.Bool("version", false, "print version and exit")
+	timeoutFlag := flag.Duration("timeout", 30*time.Second, "time limit for each hop")
+	maxFlag := flag.Int("max-redirects", 20, "most redirects to follow")
+	blockFlag := flag.Bool("block-private", false, "refuse private, loopback and other non-public addresses")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: redirects [options] <url>\n\nOptions:\n")
 		flag.PrintDefaults()
@@ -44,7 +48,11 @@ func main() {
 		os.Exit(2)
 	}
 
-	data := redirects.Get(args[0])
+	data := redirects.GetWithOptions(args[0], redirects.Options{
+		BlockPrivateIPs: *blockFlag,
+		MaxRedirects:    *maxFlag,
+		Timeout:         *timeoutFlag,
+	})
 
 	switch {
 	case *jsonFlag:
@@ -53,7 +61,7 @@ func main() {
 		printMarkdown(os.Stdout, data)
 	default:
 		p := painter{enabled: useColor(*noColorFlag)}
-		printText(os.Stdout, data, p)
+		printText(os.Stdout, os.Stderr, data, p)
 	}
 
 	if data.Error {
@@ -78,8 +86,13 @@ func printJSON(w io.Writer, data *redirects.Data) {
 	enc.Encode(data)
 }
 
-func printText(w io.Writer, data *redirects.Data, p painter) {
+// printText writes the hops to w, and warnings and errors to errW.
+func printText(w, errW io.Writer, data *redirects.Data, p painter) {
 	hops := data.Redirects
+
+	for _, warning := range data.Warnings {
+		fmt.Fprintf(errW, "%s %s\n", p.yellow("warning:"), warning)
+	}
 
 	// Column widths, measured on the plain text so colors don't break alignment
 	numW, statusW, protoW, tlsW := len("#"), len("STATUS"), len("PROTO"), len("TLS")
@@ -111,14 +124,14 @@ func printText(w io.Writer, data *redirects.Data, p painter) {
 		if len(hops) > 0 {
 			fmt.Fprintln(w)
 		}
-		fmt.Fprintf(os.Stderr, "%s %s\n", p.red("error:"), data.ErrorMessage)
+		fmt.Fprintf(errW, "%s %s\n", p.red("error:"), data.ErrorMessage)
 		return
 	}
 
-	if len(hops) == 0 {
+	final := data.Final()
+	if final == nil {
 		return
 	}
-	final := hops[len(hops)-1]
 	n := len(hops) - 1
 	noun := "redirects"
 	if n == 1 {
@@ -129,7 +142,10 @@ func printText(w io.Writer, data *redirects.Data, p painter) {
 }
 
 func printMarkdown(w io.Writer, data *redirects.Data) {
-	fmt.Fprintf(w, "# Redirects for %s\n\n", data.URL)
+	fmt.Fprintf(w, "# Redirects for `%s`\n\n", mdCode(data.URL))
+	for _, warning := range data.Warnings {
+		fmt.Fprintf(w, "> **Warning:** %s\n\n", warning)
+	}
 	fmt.Fprintln(w, "| # | Status | Protocol | TLS | URL |")
 	fmt.Fprintln(w, "|---|--------|----------|-----|-----|")
 	for _, r := range data.Redirects {
@@ -138,11 +154,19 @@ func printMarkdown(w io.Writer, data *redirects.Data) {
 			warning = " ⚠️ insecure downgrade"
 		}
 		fmt.Fprintf(w, "| %d | %s | %s | %s | `%s`%s |\n",
-			r.Number+1, statusText(r.StatusCode), r.Protocol, tlsText(r.TLSVersion), r.URL, warning)
+			r.Number+1, statusText(r.StatusCode), r.Protocol, tlsText(r.TLSVersion), mdCode(r.URL), warning)
 	}
 	if data.Error {
-		fmt.Fprintf(w, "\n**Error:** %s\n", data.ErrorMessage)
+		fmt.Fprintf(w, "\n**Error:** `%s`\n", mdCode(data.ErrorMessage))
 	}
+}
+
+// mdCode makes text safe inside a `code span` in a Markdown table: a backtick
+// would end the span and a pipe would start a new column.
+func mdCode(s string) string {
+	s = strings.ReplaceAll(s, "`", "%60")
+	s = strings.ReplaceAll(s, "|", `\|`)
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func statusText(code int) string {
@@ -181,7 +205,8 @@ func (p painter) wrap(code, s string) string {
 
 func (p painter) bold(s string) string { return p.wrap("1", s) }
 func (p painter) dim(s string) string  { return p.wrap("2", s) }
-func (p painter) red(s string) string  { return p.wrap("31", s) }
+func (p painter) red(s string) string    { return p.wrap("31", s) }
+func (p painter) yellow(s string) string { return p.wrap("33", s) }
 
 func (p painter) status(code int, s string) string {
 	switch {
